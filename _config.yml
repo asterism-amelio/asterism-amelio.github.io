@@ -1,0 +1,5 @@
+exclude:
+  - delivery
+  - AGENTS.md
+  - .agents
+  - .github
