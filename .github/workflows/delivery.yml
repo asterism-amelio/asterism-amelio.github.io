@@ -1,0 +1,44 @@
+name: Delivery
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  pages: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check release entry points
+        run: |
+          set -euo pipefail
+          bash -n delivery/deploy.sh
+          test -s .agents/skills/deploy-asterism-amelio-github-io/SKILL.md
+          grep -Fq 'docs/ci-cd.md' AGENTS.md
+      - name: Test product delivery
+        run: python3 delivery/check.py
+      - name: Package merged sources
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          git -c tar.umask=0002 archive --format=tar "$GITHUB_SHA" > source.tar
+          printf '%s %s\n' "$GITHUB_SHA" "$(sha256sum source.tar | cut -d' ' -f1)" > manifest
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push'
+        with:
+          name: delivery-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            source.tar
+            manifest
+          if-no-files-found: error
+          retention-days: 14
+      - name: Verify published content
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash delivery/verify.sh
