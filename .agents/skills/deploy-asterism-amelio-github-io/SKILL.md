@@ -1,10 +1,12 @@
 ---
 name: deploy-asterism-amelio-github-io
-description: GitHub Pagesの公開版とプライバシー文書を検証し、表示の不具合から復旧するときに使う。
+description: GitHub Pagesの本番配備を確認し、公開版とプライバシー文書を検証・復旧するときに使う。
 ---
 
-変更前の正常なmainのSHAを控え、python3 delivery/check.py を実行する。公開対象のHTMLに秘密や内部記録を入れない。Pagesの配備元はmain直下。既存のPagesビルドが統合時に自動で開始される。
+変更前の正常なmainのSHAを控え、`python3 delivery/check.py` を実行する。公開対象のHTMLに秘密や内部記録を入れない。
 
-Delivery の照合ステップは Pages API の最新ビルドが対象SHAで成功したことを確認し、公開中の index.html と privacy.html をバイト比較する。別のビルドを起動しない。新しいmainに進んだ場合は新しい版で確認する。ブラウザでトップからプライバシー文書を開いて確認する。
+GitHub Pagesの公開元がGitHub Actionsの場合、mainへの統合後、Deliveryが検査と成果物の作成を行う。Pages productionは、同じリポジトリのmainへのpushで成功したDeliveryの試行を検証し、既存の `github-pages` 環境を使って公開する。Actionsの実行記録から、DeliveryとPages productionの両方で対象SHAを確認する。公開された `index.html` と `privacy.html` の照合結果も確認し、ブラウザでトップからプライバシー文書を開く。
 
-失敗時はビルドと配信の差を確認する。内容に問題があれば対象変更のrevert PRを統合し、新しいビルドのSHA、旧内容、公開リンクを再確認する。
+移行前に公開元が「ブランチからデプロイ」の場合、GitHub Pagesがmain直下を公開し、DeliveryはPages APIと公開中のHTMLを照合する。公開元の切り替えは、Pages productionがmainに入り、既存の環境と公開対象を確認した段階で行う。
+
+公開内容に問題がある場合は、対象変更のrevert PRを統合する。復旧版のDelivery、本番配備、公開リンクを確認する。

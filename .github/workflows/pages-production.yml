@@ -1,0 +1,174 @@
+name: Pages production
+on:
+  workflow_run:
+    workflows: [Delivery]
+    types: [completed]
+    branches: [main]
+permissions: {}
+jobs:
+  verified-site:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pages: read
+    outputs:
+      artifact: ${{ steps.artifact.outputs.name }}
+    steps:
+      - name: Confirm the configured publishing source
+        id: mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mode=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .build_type)
+          if [[ "$mode" == workflow ]]; then echo "publish=true" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.mode.outputs.publish == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - if: steps.mode.outputs.publish == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: delivery-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.run_attempt }}
+          path: ${{ runner.temp }}/verified
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - name: Verify the successful attempt and stage only the existing public files
+        if: steps.mode.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ && "$RUN_ID" =~ ^[0-9]+$ && "$ATTEMPT" =~ ^[0-9]+$ ]]
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) == "$RELEASE_SHA" ]]
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/delivery.yml/runs?event=push&branch=main&head_sha=$RELEASE_SHA" \
+            --jq '.workflow_runs | max_by([.run_number,.run_attempt]) | [.id,.head_sha,.run_attempt,.conclusion] | @tsv')
+          [[ "$run" == "$RUN_ID"$'\t'"$RELEASE_SHA"$'\t'"$ATTEMPT"$'\t'success ]]
+          [[ $(git rev-parse HEAD) == "$RELEASE_SHA" ]]
+          git -c tar.umask=0002 archive --format=tar "$RELEASE_SHA" > "$RUNNER_TEMP/checkout.tar"
+          cmp "$RUNNER_TEMP/checkout.tar" "$RUNNER_TEMP/verified/source.tar"
+          read -r sha digest extra < "$RUNNER_TEMP/verified/manifest"
+          [[ "$sha" == "$RELEASE_SHA" && -z "$extra" && "$digest" == "$(sha256sum "$RUNNER_TEMP/checkout.tar" | cut -d' ' -f1)" ]]
+          mkdir "$RUNNER_TEMP/pages"
+          cp index.html privacy.html "$RUNNER_TEMP/pages/"
+      - name: Name the artifact for this attempt
+        if: steps.mode.outputs.publish == 'true'
+        id: artifact
+        run: echo "name=github-pages-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - if: steps.mode.outputs.publish == 'true'
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: ${{ runner.temp }}/pages
+  publish:
+    needs: verified-site
+    if: needs.verified-site.outputs.artifact != ''
+    concurrency:
+      group: github-pages-production
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: https://asterism-amelio.github.io/
+    steps:
+      - name: Read back the last production deployment before publishing
+        id: prior
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          current_job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.name == "publish") | .html_url')
+          [[ "$current_job" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/job/"* ]]
+          deployments=$(gh api --paginate "repos/$GITHUB_REPOSITORY/deployments?environment=github-pages&per_page=100" \
+            --jq '.[] | [.id,.sha] | @tsv')
+          while IFS=$'\t' read -r id sha; do
+            if [[ -z "$id" ]]; then continue; fi
+            [[ "$id" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ ]]
+            status=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" \
+              --jq '.[0] | [.state,.environment_url,(.log_url // .target_url)] | @tsv')
+            if [[ "$status" == *$'\t'"$current_job" ]]; then continue; fi
+            if [[ "$status" == success$'\t'https://asterism-amelio.github.io/$'\t'* ]]; then
+              if [[ "$sha" == "$RELEASE_SHA" ]]; then echo 'applied=true' >> "$GITHUB_OUTPUT"; fi
+              exit 0
+            fi
+            if [[ "$status" == inactive$'\t'* ]]; then continue; fi
+            job_url=${status##*$'\t'}
+            job_id=${job_url##*/}
+            if [[ "$job_url" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/"*"/job/$job_id" && "$job_id" =~ ^[0-9]+$ ]]; then
+              publish_state=$(gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id" --jq '
+                [.status, ([.steps[]? | select(.name == "Publish verified Pages artifact")][0].conclusion // ""),
+                 ([.steps[]? | select(.name == "Publish verified Pages artifact")][0].status // "")] | @tsv')
+              if [[ "$publish_state" == *$'\t'success$'\t'completed ]]; then
+                if [[ "$sha" == "$RELEASE_SHA" ]]; then echo 'applied=true' >> "$GITHUB_OUTPUT"; fi
+                exit 0
+              fi
+              case "$publish_state" in
+                completed$'\t'skipped$'\t'completed|queued$'\t\t'|waiting$'\t\t'|pending$'\t\t') continue ;;
+              esac
+            fi
+            printf 'Prior Pages deployment %s is unresolved for %s\n' "$id" "$sha" >&2
+            exit 1
+          done <<< "$deployments"
+      - name: Confirm the production branch and successful source run are unchanged
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ && "$RUN_ID" =~ ^[0-9]+$ && "$ATTEMPT" =~ ^[0-9]+$ ]]
+          [[ "$GITHUB_SHA" == "$RELEASE_SHA" ]]
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .build_type) == workflow ]]
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) == "$RELEASE_SHA" ]]
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/delivery.yml/runs?event=push&branch=main&head_sha=$RELEASE_SHA" \
+            --jq '.workflow_runs | max_by([.run_number,.run_attempt]) | [.id,.head_sha,.run_attempt,.conclusion] | @tsv')
+          [[ "$run" == "$RUN_ID"$'\t'"$RELEASE_SHA"$'\t'"$ATTEMPT"$'\t'success ]]
+      - name: Publish verified Pages artifact
+        if: steps.prior.outputs.applied != 'true'
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+        with:
+          artifact_name: ${{ needs.verified-site.outputs.artifact }}
+      - name: Confirm the existing public entry points
+        env:
+          PAGE_URL: https://asterism-amelio.github.io/
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for file in index.html privacy.html; do
+            gh api "repos/$GITHUB_REPOSITORY/contents/$file?ref=$RELEASE_SHA" --jq .content | base64 -d > "$RUNNER_TEMP/expected"
+            verified=false
+            for attempt in {1..8}; do
+              if curl -fsS --max-time 15 "${PAGE_URL}$file" > "$RUNNER_TEMP/live" &&
+                  cmp -s "$RUNNER_TEMP/expected" "$RUNNER_TEMP/live"; then
+                verified=true
+                break
+              fi
+              sleep 5
+            done
+            if [[ "$verified" != true ]]; then
+              printf 'Published file did not match %s: %s\n' "$RELEASE_SHA" "$file" >&2
+              exit 1
+            fi
+          done
