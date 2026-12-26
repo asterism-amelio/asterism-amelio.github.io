@@ -9,4 +9,6 @@ GitHub Pagesの公開元がGitHub Actionsの場合、mainへの統合後、Deliv
 
 移行前に公開元が「ブランチからデプロイ」の場合、GitHub Pagesがmain直下を公開し、DeliveryはPages APIと公開中のHTMLを照合する。公開元の切り替えは、Pages productionがmainに入り、既存の環境と公開対象を確認した段階で行う。
 
+公開元を切り替えた後は、次の通常のPRをmainへ統合し、そのpushで起動したDeliveryと、続いて起動したPages productionの完了を記録する。Deliveryの完了時刻と、同じSHAの `github-pages` 環境への配備完了時刻を照合する。
+
 公開内容に問題がある場合は、対象変更のrevert PRを統合する。復旧版のDelivery、本番配備、公開リンクを確認する。
