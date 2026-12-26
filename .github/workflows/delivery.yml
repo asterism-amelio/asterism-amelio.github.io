@@ -41,4 +41,6 @@ jobs:
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash delivery/verify.sh
+        run: |
+          mode=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .build_type)
+          if [[ "$mode" == legacy ]]; then bash delivery/verify.sh; fi
